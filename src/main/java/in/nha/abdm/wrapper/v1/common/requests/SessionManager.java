@@ -9,6 +9,7 @@ import io.netty.handler.timeout.ReadTimeoutException;
 import io.netty.handler.timeout.TimeoutException;
 import java.text.MessageFormat;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.UUID;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -22,10 +23,10 @@ import org.springframework.retry.annotation.Backoff;
 import org.springframework.retry.annotation.Retryable;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.reactive.function.BodyInserters;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.Exceptions;
 import reactor.netty.http.client.HttpClient;
 import reactor.netty.transport.ProxyProvider;
@@ -35,7 +36,11 @@ import reactor.util.retry.Retry;
 public class SessionManager {
 
   @Autowired ApplicationConfig applicationConfig;
-  private String accessToken;
+  private volatile String accessToken;
+  private volatile Instant accessTokenFetchedAt;
+
+  /** ABDM gateway tokens live 20 minutes; past this age a request starts a new session first. */
+  static final Duration TOKEN_REFRESH_AGE = Duration.ofMinutes(18);
 
   @Value("${gatewayBaseUrl}")
   private String gatewayBaseUrl;
@@ -82,8 +87,10 @@ public class SessionManager {
     return headers;
   }
 
-  private String fetchAccessToken() {
-    if (accessToken == null) {
+  private synchronized String fetchAccessToken() {
+    if (accessToken == null || isStale(accessTokenFetchedAt, Instant.now())) {
+      // The scheduled refresh normally keeps the token fresh. When it fails (the gateway
+      // answered 500 on 2026-12-14), refresh here instead of sending a token about to expire.
       try {
         startSession();
       } catch (Throwable e) {
@@ -91,6 +98,19 @@ public class SessionManager {
       }
     }
     return accessToken;
+  }
+
+  static boolean isStale(Instant fetchedAt, Instant now) {
+    return fetchedAt == null || !now.isBefore(fetchedAt.plus(TOKEN_REFRESH_AGE));
+  }
+
+  /** A failure worth retrying: the gateway's 5xx, a refused connection or a timeout. */
+  static boolean isRetryable(Throwable throwable) {
+    return (throwable instanceof WebClientResponseException
+            && ((WebClientResponseException) throwable).getStatusCode().is5xxServerError())
+        || throwable instanceof WebClientRequestException
+        || throwable instanceof ReadTimeoutException
+        || throwable instanceof java.util.concurrent.TimeoutException;
   }
 
   /**
@@ -118,6 +138,7 @@ public class SessionManager {
               "Bearer {0}", responseEntity.getBody().findValue("accessToken").asText());
       if (accessTokenResponse != null) {
         accessToken = accessTokenResponse;
+        accessTokenFetchedAt = Instant.now();
       } else {
         log.error(
             "Empty access token found"
@@ -146,14 +167,7 @@ public class SessionManager {
         .body(BodyInserters.fromValue(createSessionRequest))
         .retrieve()
         .toEntity(ObjectNode.class)
-        .retryWhen(
-            Retry.backoff(5, Duration.ofSeconds(2))
-                .filter(
-                    throwable ->
-                        throwable instanceof HttpServerErrorException
-                            || throwable instanceof WebClientRequestException
-                            || throwable instanceof ReadTimeoutException
-                            || throwable instanceof java.util.concurrent.TimeoutException))
+        .retryWhen(Retry.backoff(5, Duration.ofSeconds(2)).filter(SessionManager::isRetryable))
         .block();
   }
 
