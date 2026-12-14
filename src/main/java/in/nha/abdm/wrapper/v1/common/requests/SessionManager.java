@@ -91,6 +91,8 @@ public class SessionManager {
     if (accessToken == null || isStale(accessTokenFetchedAt, Instant.now())) {
       // The scheduled refresh normally keeps the token fresh. When it fails (the gateway
       // answered 500 on 2026-12-14), refresh here instead of sending a token about to expire.
+      // startSession() shares this monitor, so a request waits for a scheduled refresh in
+      // flight and then sees its token instead of starting a second session.
       try {
         startSession();
       } catch (Throwable e) {
@@ -122,7 +124,7 @@ public class SessionManager {
       value = {WebClientRequestException.class, ReadTimeoutException.class, TimeoutException.class},
       maxAttempts = 5,
       backoff = @Backoff(delay = 1000, multiplier = 2))
-  public void startSession() throws Throwable {
+  public synchronized void startSession() throws Throwable {
 
     CreateSessionRequest createSessionRequest =
         CreateSessionRequest.builder()
